@@ -1,11 +1,5 @@
 """
-Week 3: vectorize environment stepping across CPU cores and measure throughput.
-
-Run from RL-control/ with: python scripts/benchmark_vectorization.py
-
-IMPORTANT (Windows): AsyncVectorEnv spawns separate processes, so this script
-MUST be run with the `if __name__ == "__main__":` guard below intact, or
-Windows multiprocessing will fail / recursively re-launch itself.
+vectorize environment stepping across CPU cores and measure throughput.
 """
 import sys
 import os

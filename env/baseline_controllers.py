@@ -1,6 +1,5 @@
 """
 Classical control baselines for the attitude control environment: PID and LQR.
-These are the reference controllers your RL policies (PPO/SAC) get compared against.
 """
 import numpy as np
 from scipy.linalg import solve_continuous_are

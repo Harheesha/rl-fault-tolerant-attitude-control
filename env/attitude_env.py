@@ -28,25 +28,49 @@ class AttitudeControlEnv(gym.Env):
     """
     Spacecraft three-axis attitude control environment.
 
-    Observation (16 dims):
+    Observation (16 or 13 dims, see `include_health_flags`):
         error quaternion (4) + body angular velocity (3)
         + reference angular rate (3) + previous torque (3)
-        + actuator health flags (3)
+        + actuator health flags (3, optional)
 
     Action (3 dims):
         reaction-wheel torque commands in [-tau_max, tau_max]
 
     Fault modes (set `fault_type` at construction or via env.fault_type):
-        "nominal"      - no degradation
-        "partial_loss" - effectiveness scaling factor < 1 on one axis
-        "bias_drift"   - slowly growing constant torque offset
-        "saturation"   - commanded torque clipped below tau_max
+        "nominal"        - no degradation
+        "partial_loss"   - effectiveness scaling factor < 1 on one axis
+        "bias_drift"     - slowly growing constant torque offset
+        "saturation"     - commanded torque clipped below tau_max
+        "stuck_actuator" - HELD-OUT fault for generalization testing only.
+                            Wheel freezes at the torque commanded on the
+                            very first step of the episode and ignores
+                            every command after that. Never appears in
+                            FAULT_SCENARIOS used for training.
+
+    Safety constraint tracking:
+        Every step, `info` reports whether the current state violates the
+        mission-level safety envelope (pointing error beyond
+        `pointing_threshold`, or angular rate beyond `rate_threshold` on
+        any axis), plus a severity score (how far past threshold). This
+        is the primary evaluation signal for the paper -- aggregate these
+        per-episode in scripts/evaluate.py rather than relying on reward
+        curves alone.
+
+    `include_health_flags` (default True, preserves original behavior):
+        When False, the last 3 observation dims (actuator health) are
+        dropped, so the policy must infer degradation from dynamics alone
+        instead of being told which axis/how much is faulted. Run both
+        variants if the paper wants to distinguish "fault-aware" from
+        "hidden fault" robustness claims.
     """
 
     metadata = {"render_modes": []}
 
     def __init__(self, dt=0.05, max_steps=400, tau_max=0.05,
-                 inertia=None, fault_type="nominal", fault_params=None):
+                 inertia=None, fault_type="nominal", fault_params=None,
+                 include_health_flags=True,
+                 pointing_threshold=0.0873,   # ~5 deg, radians
+                 rate_threshold=0.2):         # rad/s
         super().__init__()
         self.dt = dt
         self.max_steps = max_steps
@@ -56,16 +80,25 @@ class AttitudeControlEnv(gym.Env):
 
         self.fault_type = fault_type
         self.fault_params = fault_params or {}
+        self.include_health_flags = include_health_flags
+        self.pointing_threshold = pointing_threshold
+        self.rate_threshold = rate_threshold
 
-        high = np.array([1, 1, 1, 1,                      # error quaternion
-                          10, 10, 10,                      # body angular velocity
-                          5, 5, 5,                          # reference angular rate
-                          tau_max, tau_max, tau_max,        # previous torque
-                          1, 1, 1], dtype=np.float32)       # actuator health flags
+        obs_dim = 13 + (3 if include_health_flags else 0)
+        high_list = [1, 1, 1, 1,                    # error quaternion
+                     10, 10, 10,                     # body angular velocity
+                     5, 5, 5,                         # reference angular rate
+                     tau_max, tau_max, tau_max]       # previous torque
+        if include_health_flags:
+            high_list += [1, 1, 1]                    # actuator health flags
+        high = np.array(high_list, dtype=np.float32)
+        assert len(high) == obs_dim
         self.observation_space = spaces.Box(low=-high, high=high, dtype=np.float32)
         self.action_space = spaces.Box(low=-tau_max, high=tau_max, shape=(3,), dtype=np.float32)
 
         self._step_count = 0
+        self._stuck_torque = None
+        self._in_violation_streak = 0
         self.rng = np.random.default_rng()
 
     def _apply_fault(self, action, t):
@@ -95,6 +128,13 @@ class AttitudeControlEnv(gym.Env):
             torque[axis] = np.clip(torque[axis], -cap, cap)
             health[axis] = cap / self.tau_max
 
+        elif self.fault_type == "stuck_actuator":
+            axis = self.fault_params.get("axis", 0)
+            if self._stuck_torque is None:
+                self._stuck_torque = torque[axis]
+            torque[axis] = self._stuck_torque
+            health[axis] = 0.0
+
         else:
             raise ValueError(f"Unknown fault_type: {self.fault_type}")
 
@@ -122,18 +162,22 @@ class AttitudeControlEnv(gym.Env):
         self.prev_torque = np.zeros(3)
         self._step_count = 0
         self._sim_time = 0.0
+        self._stuck_torque = None
+        self._in_violation_streak = 0
 
         obs = self._get_obs(health=np.ones(3, dtype=np.float32))
         return obs, {}
 
     def _get_obs(self, health):
-        return np.concatenate([
+        parts = [
             self.q_err.astype(np.float32),
             self.omega.astype(np.float32),
             self.omega_ref.astype(np.float32),
             self.prev_torque.astype(np.float32),
-            health.astype(np.float32),
-        ])
+        ]
+        if self.include_health_flags:
+            parts.append(health.astype(np.float32))
+        return np.concatenate(parts)
 
     def step(self, action):
         action = np.clip(action, -self.tau_max, self.tau_max)
@@ -142,7 +186,6 @@ class AttitudeControlEnv(gym.Env):
         def deriv(q, w):
             return self._dynamics(q, w, torque)
 
-        # RK4 integration
         q, w = self.q_err, self.omega
         k1q, k1w = deriv(q, w)
         k2q, k2w = deriv(quat_normalize(q + 0.5*self.dt*k1q), w + 0.5*self.dt*k1w)
@@ -158,9 +201,56 @@ class AttitudeControlEnv(gym.Env):
         att_error = 2 * np.arccos(np.clip(abs(self.q_err[0]), -1.0, 1.0))
         reward = -(att_error**2) - 0.01*np.sum(self.omega**2) - 0.001*np.sum(torque**2)
 
-        terminated = bool(att_error > 3.0)   # tumbling out of control -> end episode
+        pointing_violation = bool(att_error > self.pointing_threshold)
+        rate_violation = bool(np.any(np.abs(self.omega) > self.rate_threshold))
+        in_violation = pointing_violation or rate_violation
+        pointing_excess = max(0.0, att_error - self.pointing_threshold)
+        rate_excess = max(0.0, float(np.max(np.abs(self.omega))) - self.rate_threshold)
+        severity = float(pointing_excess + rate_excess)
+
+        if in_violation:
+            self._in_violation_streak = 0
+        else:
+            self._in_violation_streak += 1
+        recovered = self._in_violation_streak >= 10
+
+        terminated = bool(att_error > 3.0)
         truncated = bool(self._step_count >= self.max_steps)
 
         obs = self._get_obs(health)
-        info = {"att_error": att_error, "health": health}
+        info = {
+            "att_error": att_error,
+            "health": health,
+            "violation": in_violation,
+            "pointing_violation": pointing_violation,
+            "rate_violation": rate_violation,
+            "severity": severity,
+            "recovered": recovered,
+            "step": self._step_count,
+        }
         return obs, reward, terminated, truncated, info
+
+
+class MixedFaultAttitudeEnv(AttitudeControlEnv):
+    """
+    Same dynamics as AttitudeControlEnv, but at every reset() samples one
+    fault configuration uniformly at random from `fault_pool` (a list of
+    (fault_type, fault_params) tuples). Training a single policy on this
+    wrapper -- rather than one policy per fault via AttitudeControlEnv --
+    is what makes the stuck_actuator zero-shot evaluation a genuine
+    generalization test instead of an interpolation between fault-specific
+    specialists.
+    """
+
+    def __init__(self, fault_pool, **kwargs):
+        self.fault_pool = fault_pool
+        first_type, first_params = fault_pool[0]
+        super().__init__(fault_type=first_type, fault_params=first_params, **kwargs)
+
+    def reset(self, seed=None, options=None):
+        obs, info = super().reset(seed=seed, options=options)
+        idx = int(self.rng.integers(0, len(self.fault_pool)))
+        self.fault_type, self.fault_params = self.fault_pool[idx]
+        self._stuck_torque = None
+        info["sampled_fault_type"] = self.fault_type
+        return obs, info
